@@ -1,5 +1,5 @@
-from turbos.moments.pressure import dev_P, scalar_pressure
-from turbos.gradients.pderiv import div, vec_grad, strain_tensor
+from turbOS.moments.pressure import dev_P, scalar_pressure
+from turbOS.gradients.pderiv import div, vec_grad, strain_tensor
 import xarray as xr
 
 

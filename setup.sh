@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-
+source "$(conda info --base)/etc/profile.d/conda.sh"
 set -e
 
-ENV_NAME="turbos"
+ENV_NAME="turbOS"
 
 if conda env list | grep -q "^${ENV_NAME} "; then
     echo "Updating $ENV_NAME"

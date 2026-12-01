@@ -1,7 +1,8 @@
+source "$(conda info --base)/etc/profile.d/conda.sh"
 set -e
 
-ENV_NAME="turbos"
-
+ENV_NAME="turbOS"
+conda init
 conda activate "$ENV_NAME"
 
 pip install -e .
