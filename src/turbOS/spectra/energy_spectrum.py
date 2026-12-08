@@ -3,6 +3,8 @@ import numpy as np
 import xarray as xr
 
 from .._core import cartesian, spatial_dims, spacing
+from ..fields import squared_magnitude
+from .fft import fft
 
 
 def energy_spectrum(
@@ -36,8 +38,7 @@ def energy_spectrum(
         Divide shell sums by dk. False returns energy per shell (overlapping
         shell sums in legacy mode).
     remove_mean : bool, optional
-        Remove each component's spatial mean. Defaults to True for legacy
-        and False for Parseval, matching the respective original APIs.
+        Remove each component's spatial mean. Defaults to True. Pass False to retain the DC mode.
     lengths : sequence of float, optional
         Explicit physical domain lengths, in dims order. By default, infer
         L = N * abs(dx) from uniform grid coordinates. An override permits
@@ -52,7 +53,7 @@ def energy_spectrum(
     Notes
     -----
     Assumes periodic uniform Cartesian sampling without repeated endpoints.
-    Dask requires a single chunk along each transformed dimension and c.
+    Dask requires a single chunk along each transformed dimension only.
     """
     if not isinstance(f, xr.DataArray):
         raise TypeError("Expected an xarray.DataArray.")
@@ -69,24 +70,27 @@ def energy_spectrum(
     if legacy and dims != ("x", "y"):
         raise ValueError("Legacy spectrum requires dims=('x', 'y').")
     shape = tuple(f.sizes[d] for d in dims)
-    if lengths is None:
-        lengths = tuple(n * abs(spacing(f, d)) for d, n in zip(dims, shape))
-    else:
-        lengths = tuple(float(L) for L in lengths)
-        if len(lengths) != len(dims) or any(not np.isfinite(L) or L <= 0 for L in lengths):
-            raise ValueError("Provide one positive finite length per transform dimension.")
-    vector = "c" in f.dims
-    if vector:
+    if "c" in f.dims:
         f = cartesian(f, "c")
-    core = list(dims) + (["c"] if vector else [])
+    if remove_mean and legacy:
+        f = f - f.mean(dims, skipna=False)
+    if lengths is not None:
+        lengths = tuple(map(float, lengths))
+    coeff = fft(f, dims=dims, lengths=lengths)
+    kdims = [f"k_{d}" for d in dims]
+    k_axes = [coeff[kd].to_numpy() for kd in kdims]
+    power = 0.5 * squared_magnitude(coeff)
     axes = tuple(range(len(dims)))
 
     if legacy:
         if dk is not None:
             raise ValueError("Legacy mode uses its original fixed dk.")
         nx, ny = shape
+        # Keep legacy arithmetic at strict shell boundaries.
+        domain_lengths = (tuple(lengths) if lengths is not None else
+                          tuple(n * abs(spacing(f, d)) for n, d in zip(shape, dims)))
         kx, ky = [np.fft.fftshift(np.fft.fftfreq(n)) * n * (2*np.pi/L)
-                  for n, L in zip(shape, lengths)]
+                  for n, L in zip(shape, domain_lengths)]
         radius = np.sqrt(kx[:, None]**2 + ky[None, :]**2)
         dk = float(abs(radius[1, 0] - radius[0, 0]))
         k = radius[nx//2, ny//2:][:min(nx//2, ny//2)]
@@ -99,10 +103,9 @@ def energy_spectrum(
             sorted_power = np.fft.fftshift(power, axes=axes).ravel()[order]
             return np.array([sorted_power[lo:hi].sum() for lo, hi in zip(lower, upper)])
     else:
-        dk = min(2*np.pi/L for L in lengths) if dk is None else float(dk)
+        dk = min(abs(k[1]) for k in k_axes) if dk is None else float(dk)
         if not np.isfinite(dk) or dk <= 0:
             raise ValueError("dk must be finite and positive.")
-        k_axes = [2*np.pi*np.fft.fftfreq(n, d=L/n) for n, L in zip(shape, lengths)]
         radius = np.sqrt(sum(ki**2 for ki in np.meshgrid(*k_axes, indexing="ij", sparse=True)))
         bins = np.floor(radius/dk + 0.5).astype(np.intp).ravel()
         nbins = int(bins.max()) + 1
@@ -111,22 +114,16 @@ def energy_spectrum(
         def shell_sum(power):
             return np.bincount(bins, weights=power.ravel(), minlength=nbins)
 
-    def kernel(a):
-        # Subtract mean explicitly in legacy mode to reproduce old arithmetic.
-        if legacy and remove_mean:
-            a = a - a.mean(axis=axes, keepdims=True)
-        coeff = np.fft.fftn(a, axes=axes, norm="forward")
-        power = 0.5 * np.abs(coeff)**2
-        if vector:
-            power = power.sum(axis=-1)
+    def kernel(mode_power):
         if remove_mean and not legacy:
-            power[(0,) * len(dims)] = 0
-        result = shell_sum(power)
+            mode_power = mode_power.copy()
+            mode_power[(0,) * len(dims)] = 0
+        result = shell_sum(mode_power)
         return result / dk if density else result
 
     result = xr.apply_ufunc(
-        kernel, f,
-        input_core_dims=[core], output_core_dims=[["k"]],
+        kernel, power,
+        input_core_dims=[kdims], output_core_dims=[["k"]],
         vectorize=True, dask="parallelized",
         dask_gufunc_kwargs={"output_sizes": {"k": len(k)}},
         output_dtypes=[np.float64],
