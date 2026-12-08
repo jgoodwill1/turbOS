@@ -4,7 +4,7 @@ Minimal P3D reader.
 Goals
 -----
 - Support legacy P3D movie files and newer HDF5 snapshots.
-- Return a consistent xarray.Dataset.
+- Return a consistent xarray.Dataset with simulation and grid metadata.
 - Keep file-format logic separate from scientific analysis.
 - Support canonical variables such as B, E, ue, ui, Pe, Pi.
 """
@@ -70,7 +70,7 @@ class P3D:
         self.paramfile = self._find_paramfile()
         self.params = load_params(self.paramfile)
 
-        # Make common run parameters available as attributes.
+        # Make run parameters and derived grid properties available as attributes.
         for key, value in self.params.items():
             setattr(self, key, value)
 
@@ -87,6 +87,11 @@ class P3D:
     def load_xarray(self, slices, variables):
         """
         Load one or more snapshots as a canonical xarray.Dataset.
+
+        Dataset attributes contain scalar simulation parameters, global grid
+        sizes, domain lengths, grid spacings, and run metadata. Spatial field
+        attributes also include grid metadata for standalone DataArray analysis.
+        For multiple snapshots, time and snapshot number are coordinates.
 
         Examples
         --------
@@ -121,13 +126,19 @@ class P3D:
         if not datasets:
             raise ValueError("slices must contain at least one snapshot")
 
-        return xr.concat(
-            [
-                ds.expand_dims(time=[ds.attrs["time"]])
-                for ds in datasets
-            ],
-            dim="time",
-        )
+        # Snapshot-specific metadata belongs on the time axis, not in the
+        # global attributes (which would otherwise describe the first slice).
+        times = [ds.attrs["time"] for ds in datasets]
+        indices = [ds.attrs["snapshot"] for ds in datasets]
+
+        ds = xr.concat(datasets, dim=xr.IndexVariable("time", times))
+        ds = ds.assign_coords(snapshot=("time", indices))
+        ds.attrs.pop("time", None)
+        ds.attrs.pop("snapshot", None)
+        ds.time.attrs["long_name"] = "Simulation time"
+        ds.snapshot.attrs["long_name"] = "Snapshot index"
+
+        return ds
 
     # Optional shorter alias.
     snapshot = load_xarray
@@ -144,13 +155,56 @@ class P3D:
 
         ds = self._canonicalize(raw, requested)
 
+        ds.attrs.update(self._run_attrs())
         ds.attrs.update({
-            "run": self.name,
             "snapshot": index,
-            "format": self.format,
+            "time": raw.attrs["time"],
         })
 
+        # Retain geometry when a field is extracted as a DataArray.
+        grid = self._grid_attrs()
+        for name in ds.data_vars:
+            ds[name].attrs.update(grid)
+
+        for axis in ("x", "y", "z"):
+            if axis in ds.coords:
+                ds[axis].attrs.update({
+                    "long_name": f"{axis} position",
+                    "spacing": grid[f"d{axis}"],
+                    "domain_length": grid[f"l{axis}"],
+                    "grid_points": grid[f"n{axis}"],
+                })
+
         return ds
+
+    def _grid_attrs(self):
+        """Global grid geometry from the P3D parameter file."""
+        return {
+            key: self.params[key]
+            for key in ("nx", "ny", "nz", "lx", "ly", "lz",
+                        "dx", "dy", "dz", "ndim")
+        }
+
+    def _run_attrs(self):
+        """Flat scalar metadata suitable for xarray dataset attributes."""
+        attrs = {}
+        for key, value in self.params.items():
+            # Store flag macros as integers for NetCDF compatibility.
+            # Lists such as logvars remain available in run.params.
+            if isinstance(value, bool):
+                attrs[key] = int(value)
+            elif isinstance(value, (int, float, str)):
+                attrs[key] = value
+
+        attrs.update({
+            "run": self.name,
+            "format": self.format,
+            "rundir": str(self.rundir),
+            "paramfile": str(self.paramfile),
+            "filenum": self.filenum,
+            "numslices": self.numslices,
+        })
+        return attrs
 
     def _resolve_native(self, requested):
         native = []
@@ -564,14 +618,15 @@ def load_params(paramfile):
     else:
         params["dtmovie"] = params["movieout"]
 
-    # Global grid.
-    params["nx"] = int(params["pex"] * params["nx"])
-    params["ny"] = int(params["pey"] * params["ny"])
-    params["nz"] = int(params["pez"] * params["nz"])
+    # Global grid. Preserve the original per-process grid sizes as well.
+    for axis in ("x", "y", "z"):
+        n = f"n{axis}"
+        params[f"{n}_local"] = int(params[n])
+        params[n] = int(params[f"pe{axis}"] * params[n])
+        params[f"d{axis}"] = params[f"l{axis}"] / params[n]
 
-    params["dx"] = params["lx"] / params["nx"]
-    params["dy"] = params["ly"] / params["ny"]
-    params["dz"] = params["lz"] / params["nz"]
+    # Number of non-singleton spatial dimensions (e.g. 2 for 2D3V).
+    params["ndim"] = sum(params[n] > 1 for n in ("nx", "ny", "nz"))
 
     # Needed only for byte-compressed legacy movie output.
     movie_header = params.get("movie_header")
