@@ -14,6 +14,9 @@ from pathlib import Path
 import numpy as np
 import xarray as xr
 
+from ..core.tensor import create_tensor
+from ..core.vector import create_vector
+
 
 # Native fields that can be read directly from P3D output.
 PRIMITIVES = {
@@ -60,9 +63,12 @@ class P3D:
         P3D run directory.
     filenum : str, default "000"
         Legacy movie-file number.
+    snapshot_prefix : str, optional
+        Restrict HDF5 discovery to one filename prefix when the directory
+        contains multiple series with overlapping snapshot numbers.
     """
 
-    def __init__(self, rundir, filenum="000"):
+    def __init__(self, rundir, filenum="000", *, snapshot_prefix=None):
         self.rundir = Path(rundir).expanduser().resolve()
         self.name = self.rundir.name
         self.filenum = str(filenum).zfill(3)
@@ -74,24 +80,36 @@ class P3D:
         for key, value in self.params.items():
             setattr(self, key, value)
 
-        self.format = self._detect_format()
+        self._hdf_paths = self._discover_hdf5(snapshot_prefix)
+        self.format = "hdf5" if self._hdf_paths else "movie"
 
         # Loaded lazily only for compressed legacy movie files.
         self._movie_log = None
-        self.numslices = self._get_num_slices()
+        if self.format == "hdf5":
+            self.snapshot_numbers = tuple(sorted(self._hdf_paths))
+            self.numslices = len(self.snapshot_numbers)
+        else:
+            self.numslices = self._get_num_slices()
+            self.snapshot_numbers = range(self.numslices)
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
-    def load_xarray(self, slices, variables):
+    def load_xarray(self, slices, variables, *, by="index"):
         """
         Load one or more snapshots as a canonical xarray.Dataset.
 
-        Dataset attributes contain scalar simulation parameters, global grid
-        sizes, domain lengths, grid spacings, and run metadata. Spatial field
-        attributes also include grid metadata for standalone DataArray analysis.
-        For multiple snapshots, time and snapshot number are coordinates.
+        With by="index", slices are zero-based positions in snapshot_numbers.
+        HDF5 snapshots are sorted numerically by their filename suffix. Use
+        by="number" to select those suffixes directly. For movie files the
+        number and index are the same.
+
+        Dataset attributes contain file provenance and selected grid and
+        simulation parameters. Full parameters are available in run.params.
+        Snapshot index and time are attributes for a single snapshot. When
+        loading multiple snapshots, they become coordinates, along with
+        the filename snapshot number for HDF5 output.
 
         Examples
         --------
@@ -105,34 +123,39 @@ class P3D:
             variables=["B", "Pe"],
         )
         """
-        if variables == "all":
-            variables = CANONICAL_ALL
-        elif variables == "all_raw":
-            variables = sorted(PRIMITIVES)
-        elif isinstance(variables, str):
-            variables = [variables]
+        if by not in ("index", "number"):
+            raise ValueError("by must be 'index' or 'number'.")
+
+        if isinstance(variables, str):
+            if variables == "all":
+                variables = CANONICAL_ALL
+            elif variables == "all_raw":
+                variables = sorted(PRIMITIVES)
+            else:
+                variables = [variables]
 
         requested = list(variables)
         native = self._resolve_native(requested)
 
         if isinstance(slices, (int, np.integer)):
-            return self._load_one(int(slices), requested, native)
+            return self._load_one(self._resolve_index(slices, by), requested, native)
 
-        datasets = [
-            self._load_one(int(index), requested, native)
-            for index in slices
-        ]
-
-        if not datasets:
+        indices = [self._resolve_index(selection, by) for selection in slices]
+        if not indices:
             raise ValueError("slices must contain at least one snapshot")
+        datasets = [self._load_one(index, requested, native) for index in indices]
 
         # Snapshot-specific metadata belongs on the time axis, not in the
         # global attributes (which would otherwise describe the first slice).
         times = [ds.attrs["time"] for ds in datasets]
-        indices = [ds.attrs["snapshot"] for ds in datasets]
 
-        ds = xr.concat(datasets, dim=xr.IndexVariable("time", times))
+        ds = xr.concat(datasets, dim=xr.IndexVariable("time", times), join="exact")
         ds = ds.assign_coords(snapshot=("time", indices))
+        if self.format == "hdf5":
+            ds = ds.assign_coords(
+                snapshot_number=("time", [self.snapshot_numbers[index] for index in indices])
+            )
+            ds.snapshot_number.attrs["long_name"] = "Snapshot number from filename"
         ds.attrs.pop("time", None)
         ds.attrs.pop("snapshot", None)
         ds.time.attrs["long_name"] = "Simulation time"
@@ -147,18 +170,47 @@ class P3D:
     # Format-independent snapshot path
     # ------------------------------------------------------------------
 
+    def _resolve_index(self, selection, by):
+        if not isinstance(selection, (int, np.integer)):
+            raise TypeError("Snapshot selections must be integers.")
+        if by == "number" and self.format == "hdf5":
+            try:
+                return self.snapshot_numbers.index(selection)
+            except ValueError:
+                raise KeyError(
+                    f"Snapshot number {selection} is unavailable. See run.snapshot_numbers."
+                ) from None
+        if not 0 <= selection < self.numslices:
+            raise IndexError(
+                f"Snapshot index {selection} is outside the available range "
+                f"0 through {self.numslices - 1}."
+            )
+        return int(selection)
+
     def _load_one(self, index, requested, native):
         if self.format == "hdf5":
-            raw = self._load_hdf5(index, native)
+            number = self.snapshot_numbers[index]
+            raw = self._load_hdf5(self._hdf_paths[number], native)
         else:
             raw = self._load_movie(index, native)
 
         ds = self._canonicalize(raw, requested)
 
-        ds.attrs.update(self._run_attrs())
-        ds.attrs.update({
+        ds.attrs = {
+            "rundir": str(self.rundir),
+            "paramfile": str(self.paramfile),
+            "filenum": self.filenum,
+            "numslices": self.numslices,
             "snapshot": index,
             "time": raw.attrs["time"],
+        }
+        ds.attrs.update({
+            key: self.params[key]
+            for key in (
+                "ppg", "maxparticles", "nx", "ny", "nz", "lx", "ly", "lz",
+                "c_2", "m_e", "dt", "dx", "ny_local", "dy",
+            )
+            if key in self.params
         })
 
         # Retain geometry when a field is extracted as a DataArray.
@@ -184,27 +236,6 @@ class P3D:
             for key in ("nx", "ny", "nz", "lx", "ly", "lz",
                         "dx", "dy", "dz", "ndim")
         }
-
-    def _run_attrs(self):
-        """Flat scalar metadata suitable for xarray dataset attributes."""
-        attrs = {}
-        for key, value in self.params.items():
-            # Store flag macros as integers for NetCDF compatibility.
-            # Lists such as logvars remain available in run.params.
-            if isinstance(value, bool):
-                attrs[key] = int(value)
-            elif isinstance(value, (int, float, str)):
-                attrs[key] = value
-
-        attrs.update({
-            "run": self.name,
-            "format": self.format,
-            "rundir": str(self.rundir),
-            "paramfile": str(self.paramfile),
-            "filenum": self.filenum,
-            "numslices": self.numslices,
-        })
-        return attrs
 
     def _resolve_native(self, requested):
         native = []
@@ -332,7 +363,7 @@ class P3D:
                     "Compressed movie data require a movie log file."
                 )
 
-            self._movie_log = np.loadtxt(log_path)
+            self._movie_log = np.loadtxt(log_path, ndmin=2)
 
         if name not in self.logvars:
             raise KeyError(
@@ -346,15 +377,8 @@ class P3D:
     # HDF5 snapshots
     # ------------------------------------------------------------------
 
-    def _load_hdf5(self, index, variables):
+    def _load_hdf5(self, path, variables):
         import h5py
-
-        path = self.rundir / f"{self._hdf_prefix}.{index:03d}.dat"
-
-        if not path.is_file():
-            raise FileNotFoundError(
-                f"HDF5 snapshot not found: {path}"
-            )
 
         with h5py.File(path, "r") as h5:
             coords = {
@@ -410,7 +434,7 @@ class P3D:
                 )
 
             elif name == "ue":
-                out[name] = _vector_from_arrays(
+                out[name] = create_vector(
                     -raw["jex"] / raw["ne"],
                     -raw["jey"] / raw["ne"],
                     -raw["jez"] / raw["ne"],
@@ -418,7 +442,7 @@ class P3D:
                 )
 
             elif name == "ui":
-                out[name] = _vector_from_arrays(
+                out[name] = create_vector(
                     raw["jix"] / raw["ni"],
                     raw["jiy"] / raw["ni"],
                     raw["jiz"] / raw["ni"],
@@ -426,10 +450,9 @@ class P3D:
                 )
 
             elif name in ("Pe", "Pi"):
-                out[name] = _symmetric_tensor(
-                    raw,
-                    CANONICAL_DEPENDENCIES[name],
-                    name,
+                out[name] = create_tensor(
+                    *(raw[field] for field in CANONICAL_DEPENDENCIES[name]),
+                    name=name,
                 )
 
             else:
@@ -458,16 +481,30 @@ class P3D:
             f"No P3D parameter file found in {self.rundir}"
         )
 
-    def _detect_format(self):
-        snapshots = sorted(self.rundir.glob("*.???.dat"))
+    def _discover_hdf5(self, snapshot_prefix):
+        paths = {}
+        for path in sorted(self.rundir.glob("*.dat")):
+            prefix, _, suffix = path.stem.rpartition(".")
+            if snapshot_prefix is not None and prefix != snapshot_prefix:
+                continue
+            if not (suffix.isascii() and suffix.isdecimal() and path.is_file()):
+                continue
+            with path.open("rb") as stream:
+                if stream.read(8) != b"\x89HDF\r\n\x1a\n":
+                    continue
 
-        for path in snapshots:
-            with path.open("rb") as f:
-                if f.read(8) == b"\x89HDF\r\n\x1a\n":
-                    self._hdf_prefix = path.name.rsplit(".", 2)[0]
-                    return "hdf5"
+            number = int(suffix)
+            if number in paths:
+                raise ValueError(
+                    f"Duplicate P3D snapshot number {number}: "
+                    f"{paths[number].name} and {path.name}. "
+                    "If these are different series, select snapshot_prefix."
+                )
+            paths[number] = path
 
-        return "movie"
+        if snapshot_prefix is not None and not paths:
+            raise FileNotFoundError(f"No HDF5 snapshots with prefix {snapshot_prefix!r} in {self.rundir}.")
+        return paths
 
     def _coords(self):
         return {
@@ -477,12 +514,7 @@ class P3D:
         }
     
     def _get_num_slices(self):
-        if self.format == "hdf5":
-            return len(
-                list(self.rundir.glob(f"{self._hdf_prefix}.???.dat"))
-            )
-
-        # legacy movie files
+        # Legacy movie files store successive snapshots as fixed-size records.
         sample = self._movie_path("bx")
 
         bytes_per_value = {
@@ -507,63 +539,7 @@ class P3D:
 # ----------------------------------------------------------------------
 
 def _vector(ds, names, name):
-    return _vector_from_arrays(
-        ds[names[0]],
-        ds[names[1]],
-        ds[names[2]],
-        name,
-    )
-
-
-def _vector_from_arrays(x, y, z, name):
-    spatial_dims = x.dims
-
-    da = xr.concat(
-        [x, y, z],
-        dim=xr.IndexVariable(
-            "c",
-            ["x", "y", "z"],
-        ),
-    )
-
-    return da.transpose(
-        *spatial_dims,
-        "c",
-    ).rename(name)
-
-
-def _symmetric_tensor(ds, names, name):
-    xx, xy, xz, yy, yz, zz = [
-        ds[n] for n in names
-    ]
-
-    labels = ["x", "y", "z"]
-
-    row_x = xr.concat(
-        [xx, xy, xz],
-        dim=xr.IndexVariable("j", labels),
-    )
-
-    row_y = xr.concat(
-        [xy, yy, yz],
-        dim=xr.IndexVariable("j", labels),
-    )
-
-    row_z = xr.concat(
-        [xz, yz, zz],
-        dim=xr.IndexVariable("j", labels),
-    )
-
-    tensor = xr.concat(
-        [row_x, row_y, row_z],
-        dim=xr.IndexVariable("i", labels),
-    )
-
-    return tensor.transpose(
-        *xx.dims,
-        "i",
-        "j",
-    ).rename(name)
+    return create_vector(*(ds[field] for field in names), name=name)
 
 
 # ----------------------------------------------------------------------
@@ -684,4 +660,3 @@ def load_params(paramfile):
     )
 
     return params
-    

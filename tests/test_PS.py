@@ -1,82 +1,72 @@
 # %%
-%load_ext autoreload
-%autoreload 2
-
+from IPython import get_ipython
+ipy = get_ipython()
+if ipy is not None:
+    ipy.run_line_magic('reload_ext', 'autoreload')
+    ipy.run_line_magic('autoreload', '2')
 # %%
-from turbOS.io.p3d import P3D
-import matplotlib.pyplot as plt
-
-# %%
+import turbOS as tb
 import xarray as xr
-# run = P3D(
-#     "/archive/tulasi/MEGARUNS_DATA_SUBSET/149p6",
-#     filenum="000",
-# )
-# #419
-# ds = run.snapshot(419, variables=['Pe', 'ue', 'Pi', 'ui', 'J'])
-# print(ds)
-ds = xr.open_dataset('../projects/scale_filter/data/149p6_rs.nc')
-
-# %%
-f, ax = plt.subplots(1,1, sharey= True)
-vm = 1.5
-
-jz = ds['J'].sel(c = 'z').transpose()
-c0 = ax.pcolormesh(jz, cmap= 'bwr', vmin = -vm, vmax = vm)
-
-plt.tight_layout()
-plt.show()
-
-# %%
-# from turbOS.filter import kfilter
-# ds['Pe'] = kfilter(ds['Pe'], 13)
-# ds['ue'] = kfilter(ds['ue'], 13)
-# ds['Pi'] = kfilter(ds['Pi'], 13)
-# ds['ui'] = kfilter(ds['ui'], 13)
-
-# %%
-from turbOS.diagnostics.pressure_strain import pressure_strain
-
-ds['PiDe'] = pressure_strain(ds['Pe'], ds['ue'])['PiD']
-ds['PiDi'] = pressure_strain(ds['Pi'], ds['ui'])['PiD']
-
-
-# %%
 import numpy as np
 
-print('Pide=', np.mean(ds['PiDe'].values))
-print('Pidi=', np.mean(ds['PiDi'].values))
+PATH = "/archive/tulasi/MEGARUNS_DATA_SUBSET/149p6"
+
+run = tb.io.P3D(PATH)
+ds = run.snapshot(40, variables=['Pe', 'ue', 'Pi', 'ui'])
+# ds_t = xr.open_dataset('~/turbOS/projects/scale_filter/data/149p6_rs.nc')
+# ds = ds_t
+
+
+# # %%
+
+# from turbOS.core.filtering import kfilter
+
+# kf = 13
+# ds['Pe'] = kfilter(ds.Pe, kf)
+# ds['ue'] = kfilter(ds.ue, kf)
+# ds['Pi'] = kfilter(ds.Pi, kf)
+# ds['ui'] = kfilter(ds.ui, kf)
+
 
 # %%
-f, ax = plt.subplots(1,2, sharey= True)
+from turbOS.analysis import pressure_strain
+pse = pressure_strain(ds.Pe, ds.ue)
+psi = pressure_strain(ds.Pi, ds.ui)
+# %%
+import matplotlib.pyplot as plt
+from matplotlib.ticker import ScalarFormatter
+f, ax = plt.subplots(2,2, figsize = (12, 10), sharey= True)
 
-thr1 = 1e-3
-thr2 = 5e-4
+cm = plt.colormaps["seismic"]
 
-cmap = plt.colormaps["viridis"].with_extremes(under="white", over="red")
+extent = [ds.x.min(), ds.x.max(), ds.y.min(), ds.y.max()]
+inter = 'auto'
+c00 = ax[0,0].imshow(pse.PiD, interpolation= inter, origin='lower', extent=extent, cmap=cm)
+c01 = ax[0,1].imshow(psi.PiD, interpolation= inter, origin='lower', extent=extent, cmap=cm)
 
+c10 = ax[1,0].imshow(pse.ptheta, interpolation=inter, origin='lower', extent=extent, cmap=cm)
+c11 = ax[1,1].imshow(psi.ptheta, interpolation=inter, origin='lower', extent=extent, cmap=cm)
 
-pide_thr = ds["PiDe"].where(
-    np.abs(ds["PiDe"]) > thr1
-)
+# c00.set_clim(-1e-2, 1e-2)
+# c01.set_clim(-5e-3, 5e-3)
 
-
-pidi_thr = ds["PiDi"].where(
-    np.abs(ds["PiDi"]) > thr2
-)
-
-xx = ds["x"].values
-c0 = ax[0].pcolormesh(xx, xx, pide_thr, cmap= cmap, vmin = thr1)
-# c0.set_clim(-0.005, 0.005)
-# ax[0].set_box_aspect(1)
-
-c1 = ax[1].pcolormesh(xx, xx, pidi_thr, cmap= cmap, vmin = thr2)
-# c1.set_clim(-0.005, 0.005)
-# f.colorbar(c1, ax=ax[1])
-# ax[1].set_box_aspect(1)
-for a in ax:
-    a.set_aspect('equal')
-plt.tight_layout()
-plt.show()
+# c10.set_clim(-5e-2, 5e-2)
+# c11.set_clim(-5e-2, 5e-2)
 
 
+c00.set_clim(-5e-2, 5e-2)
+c01.set_clim(-1e-2, 1e-2)
+
+c10.set_clim(-5e-1, 5e-1)
+c11.set_clim(-5e-1, 5e-1)
+
+formatter = ScalarFormatter(useMathText=True) # Renders as ×10⁻⁴ instead of 1e-4
+formatter.set_scientific(True)
+formatter.set_powerlimits((0, 0))
+
+f.colorbar(c00, ax=ax[0,0], format=formatter)
+f.colorbar(c01, ax=ax[0,1], format=formatter)
+f.colorbar(c10, ax=ax[1,0], format=formatter)
+f.colorbar(c11, ax=ax[1,1], format=formatter)
+
+# %%

@@ -1,7 +1,7 @@
 # %%
 %load_ext autoreload
 %autoreload 2
-import turbOS 
+import turbOS.io as io 
 # %%
 from turbOS.sim.p3d.p3d import P3D
 import matplotlib.pyplot as plt
