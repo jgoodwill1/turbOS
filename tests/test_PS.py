@@ -12,7 +12,7 @@ import numpy as np
 PATH = "/archive/tulasi/MEGARUNS_DATA_SUBSET/149p6"
 
 run = tb.io.P3D(PATH)
-ds = run.snapshot(40, variables=['Pe', 'ue', 'Pi', 'ui'])
+ds = run.snapshot(45, variables=['Pe', 'ue', 'Pi', 'ui'])
 # ds_t = xr.open_dataset('~/turbOS/projects/scale_filter/data/149p6_rs.nc')
 # ds = ds_t
 
@@ -40,7 +40,7 @@ f, ax = plt.subplots(2,2, figsize = (12, 10), sharey= True)
 cm = plt.colormaps["seismic"]
 
 extent = [ds.x.min(), ds.x.max(), ds.y.min(), ds.y.max()]
-inter = 'auto'
+inter = 'bicubic'
 c00 = ax[0,0].imshow(pse.PiD, interpolation= inter, origin='lower', extent=extent, cmap=cm)
 c01 = ax[0,1].imshow(psi.PiD, interpolation= inter, origin='lower', extent=extent, cmap=cm)
 
@@ -53,12 +53,11 @@ c11 = ax[1,1].imshow(psi.ptheta, interpolation=inter, origin='lower', extent=ext
 # c10.set_clim(-5e-2, 5e-2)
 # c11.set_clim(-5e-2, 5e-2)
 
-
 c00.set_clim(-5e-2, 5e-2)
 c01.set_clim(-1e-2, 1e-2)
 
-c10.set_clim(-5e-1, 5e-1)
-c11.set_clim(-5e-1, 5e-1)
+c10.set_clim(-1e0, 1e0)
+c11.set_clim(-2e-1, 2e-1)
 
 formatter = ScalarFormatter(useMathText=True) # Renders as ×10⁻⁴ instead of 1e-4
 formatter.set_scientific(True)

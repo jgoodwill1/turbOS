@@ -9,6 +9,7 @@ from .binning import radial_bin_index, radial_magnitude
 from .grid import grid_spacing, numeric_field
 
 
+
 def _periodic_difference(values, shifts, axes):
     return np.roll(values, tuple(-int(shift) for shift in shifts), axis=axes) - values
 

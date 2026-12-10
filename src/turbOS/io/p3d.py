@@ -208,7 +208,7 @@ class P3D:
             key: self.params[key]
             for key in (
                 "ppg", "maxparticles", "nx", "ny", "nz", "lx", "ly", "lz",
-                "c_2", "m_e", "dt", "dx", "ny_local", "dy",
+                "c_2", "m_e", "dt", "dx", "dy", "dz"
             )
             if key in self.params
         })

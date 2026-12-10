@@ -1,157 +1,183 @@
-"""Absolute radial and directional increment moments on periodic grids."""
+import numpy as np
+import xarray as xr
+
 
 import numpy as np
 import xarray as xr
 
-from ..core.fourier import _forward, _inverse
-from ..core.grid import cartesian, numeric_field
-from ..core.increments import _periodic_difference, _sample_periodic, lag_geometry
 
+def structure_function_2d(field, lags, orders, dims=("x", "y"), *, method="direct"):
+    """Average absolute increments on a periodic grid."""
+    dx = float(field.dx)
+    dims = (dims,) if isinstance(dims, str) else tuple(dims)
+    lags = np.asarray(lags)
+    lag_coord = np.arange(len(lags)) if lags.ndim == 2 else lags
 
-def _fft_moment_maps(values, orders, axes, shape, vector):
-    """Periodic S2 and S4 maps from correlations of field moments."""
-    values = values - values.mean(axis=axes, keepdims=True)
-    if not vector:
-        values = values[..., None]
-    squared_norm = np.einsum("...c,...c->...", values, values)
-    need_second = 2 in orders
-    need_fourth = 4 in orders
-    if need_fourth:
-        square_weight = 2 if vector else 6
-        power_fourth = square_weight * abs(_forward(squared_norm, axes, real=True)) ** 2
-    power_second = 0
-    for i in range(values.shape[-1]):
-        component = values[..., i]
-        transform = _forward(component, axes, real=True)
-        if need_second:
-            power_second = power_second + abs(transform) ** 2
-        if need_fourth:
-            cubic = _forward(squared_norm * component, axes, real=True)
-            power_fourth -= 8 * (transform.conj() * cubic).real
-            if vector:
-                for j in range(i, values.shape[-1]):
-                    product = _forward(component * values[..., j], axes, real=True)
-                    power_fourth += (4 if i == j else 8) * abs(product) ** 2
+    if lags.ndim == 1:
+        lags = np.repeat(lags[:, None], len(dims), axis=1)
+    if lags.ndim != 2 or lags.shape[1] != len(dims) or not lags.size:
+        raise ValueError("Provide a nonempty lag array with one column per dimension.")
+    if lags.dtype.kind not in "iu":
+        raise ValueError("Lags must be integers.")
+    orders = np.asarray(orders)
 
-    def correlation(power):
-        return _inverse(power, shape, axes, real=True)
+    if method == "direct":
+        powers = xr.DataArray(orders, dims="order", coords={"order": orders})
+        field = field.astype(np.result_type(field.dtype, np.float64))
+        moments = []
+        for lag in lags:
+            shifts = dict(zip(dims, map(int, lag)))
+            increment = abs(field.roll(shifts, roll_coords=False) - field)
+            moments.append((increment**powers).mean(field.dims))
+        result = xr.concat(moments, dim=xr.IndexVariable("lag", lag_coord))
+    elif method == "fft":
+        if len(dims) != 1:
+            raise ValueError("method='fft' requires one dimension, such as dims='x'.")
+        data = _axis_fft_moments(field, dims[0], lags[:, 0], orders)
+        result = xr.DataArray(
+            data, dims=("order", "lag"), coords={"order": orders, "lag": lag_coord}
+        )
+    else:
+        raise ValueError("method must be 'direct' or 'fft'.")
 
-    second = squared_norm.mean()
-    scales = {2: second}
-    maps = {2: 2 * (second - correlation(power_second))} if need_second else {}
-    if need_fourth:
-        fourth = np.mean(squared_norm**2)
-        scales[4] = fourth
-        maps[4] = 2 * fourth + correlation(power_fourth)
-    return maps, scales
+    return result.transpose("order", "lag").assign_coords(
+        ell=("lag", dx * np.linalg.norm(lags, axis=1)),
+        **{f"lag_{dim}": ("lag", lags[:, i]) for i, dim in enumerate(dims)},
+    ).rename("S")
 
+def _axis_fft_moments(field, dim, lags, orders):
+    if orders.ndim != 1 or not orders.size or not np.isin(orders, [2, 4]).all():
+        raise ValueError("method='fft' supports orders 2 and 4.")
+    a = np.moveaxis(field.to_numpy(), field.get_axis_num(dim), -1)
+    if np.iscomplexobj(a):
+        raise ValueError("method='fft' requires a real field.")
+    a = a.astype(float, copy=False)
+    if not a.size or not np.isfinite(a).all():
+        raise ValueError("method='fft' requires a nonempty, finite field.")
 
-def _mean_valid(values, axis):
-    count = np.sum(~np.isnan(values), axis=axis)
-    total = np.nansum(values, axis=axis)
-    result = np.full_like(total, np.nan, dtype=float)
-    return np.divide(total, count, out=result, where=count != 0)
+    n = a.shape[-1]
+    a = a.reshape(-1, n)
+    _, exponent = np.frexp(np.abs(a).max())
+    a = np.ldexp(a, -exponent)
 
+    # Center each line independently because shifts stay within that line.
+    u = a - a[:, :1]
+    u -= u.mean(axis=-1, keepdims=True)
+    u2 = u * u
 
-def _direct_moments(values, shifts, orders, axes, vector, skipna):
-    moments = np.empty((len(orders), len(shifts)))
-    for index, shift in enumerate(shifts):
-        delta = _periodic_difference(values, shift, axes)
-        if vector:
-            square = np.einsum("...c,...c->...", delta, delta)
-        else:
-            square = delta**2
-        for j, order in enumerate(orders):
-            powered = square if order == 2 else square ** (order / 2)
-            moments[j, index] = _mean_valid(powered, None) if skipna else powered.mean()
-    return _mean_valid(moments, 1) if skipna else moments.mean(axis=1)
+    wrapped = (lags % n).astype(np.intp)
+    shifts, inverse = np.unique(np.minimum(wrapped, n - wrapped), return_inverse=True)
+    f1 = np.fft.rfft(u, axis=-1, norm="ortho")
 
+    def correlation_difference(power):
+        # Average over lines before the inverse FFT.
+        power = power.mean(axis=0)
+        power[0] = 0
+        corr = np.fft.irfft(power, n=n)
+        return corr[0] - corr[shifts]
 
-def _calculate(field, geometry, orders, method, direction, skipna):
-    field = numeric_field(field, real=True)
-    if {"i", "j"} & set(field.dims):
-        raise ValueError("Structure function expects a scalar or vector field.")
-    vector = "c" in field.dims
-    if vector:
-        field = cartesian(field, "c")
-    if method not in ("auto", "fft", "direct"):
-        raise ValueError("method must be 'auto', 'fft', or 'direct'.")
-    fft_orders = set(orders) <= {2, 4}
-    if method == "fft" and not fft_orders:
-        raise ValueError("FFT structure functions support orders 2 and 4.")
-    radial = isinstance(direction, str) and direction == "radial"
-    try_fft = method == "fft" or (method == "auto" and radial and fft_orders)
-    dims = geometry.dims
-    axes = tuple(range(len(dims)))
-    shape = tuple(field.sizes[d] for d in dims)
+    moments = {}
+    if 2 in orders:
+        moments[2] = 2 * correlation_difference(abs(f1) ** 2)
+    if 4 in orders:
+        f2 = np.fft.rfft(u2, axis=-1, norm="ortho")
+        f3 = np.fft.rfft(u2 * u, axis=-1, norm="ortho")
+        moments[4] = correlation_difference(
+            8 * (f3 * f1.conj()).real - 6 * abs(f2) ** 2
+        )
 
-    def kernel(sample):
-        # Double precision reduces cancellation in the even-order correlations.
-        sample = sample.astype(np.result_type(sample.dtype, np.float64), copy=False)
-        use_fft = try_fft and np.isfinite(sample).all()
-        if method == "fft" and not use_fft:
-            raise ValueError("FFT structure functions require finite data.")
-        result = np.full((len(orders), len(geometry.lags)), np.nan)
-        if use_fft:
-            maps, scales = _fft_moment_maps(sample, orders, axes, shape, vector)
-        for i, shifts in enumerate(geometry.vectors):
-            if not len(shifts):
-                continue
-            if not use_fft:
-                result[:, i] = _direct_moments(sample, shifts, orders, axes, vector, skipna)
-                continue
-            for j, order in enumerate(orders):
-                value = _sample_periodic(maps[order], shifts).mean()
-                if scales[order] == 0:
-                    value = 0.0
-                elif not np.isfinite(value) or value <= 1e-8 * scales[order]:
-                    value = _direct_moments(sample, shifts, (order,), axes, vector, skipna)[0]
-                result[j, i] = value
-        return result, np.bool_(use_fft)
+    # Recompute shifts where cancellation can affect small moments.
+    small = np.zeros(shifts.size, dtype=bool)
+    tolerance = np.sqrt(np.finfo(float).eps)
+    for order, values in moments.items():
+        reference = np.mean(u2 if order == 2 else u2 * u2)
+        small |= (reference > 0) & (values <= tolerance * reference)
+    for j in np.flatnonzero(small & (shifts != 0)):
+        d2 = (np.roll(a, shifts[j], axis=-1) - a) ** 2
+        if 2 in moments:
+            moments[2][j] = d2.mean()
+        if 4 in moments:
+            moments[4][j] = (d2 * d2).mean()
 
-    core = list(dims) + (["c"] if vector else [])
-    result, fft_used = xr.apply_ufunc(
-        kernel,
-        field,
-        input_core_dims=[core],
-        output_core_dims=[["order", "ell"], []],
-        vectorize=True,
-        dask="parallelized",
-        dask_gufunc_kwargs={"output_sizes": {"order": len(orders), "ell": len(geometry.lags)}},
-        output_dtypes=[np.float64, np.bool_],
+    values = np.stack([moments[p][inverse] for p in orders])
+    return np.ldexp(np.maximum(values, 0), orders.astype(int)[:, None] * exponent)
+
+def radial_structure_function(field, lags):
+    """Return S2 and S4 on a uniform, periodic 2D grid."""
+    lags = np.asarray(lags)
+    if lags.ndim != 1 or not lags.size or lags.dtype.kind not in "iu" or (lags < 0).any():
+        raise ValueError("lags must be a nonempty 1D array of nonnegative integers")
+
+    a = field.transpose("x", "y").to_numpy()
+    if np.iscomplexobj(a):
+        raise ValueError("field must contain real values")
+    a = a.astype(float, copy=False)
+    if not a.size or not np.isfinite(a).all():
+        raise ValueError("field must be a nonempty, finite, real 2D array")
+
+    # Scale by a power of two to keep Fourier products in range.
+    _, exponent = np.frexp(np.abs(a).max())
+    a = np.ldexp(a, -exponent)
+    u = a - a[0, 0]
+    u -= u.mean()
+    u2 = u * u
+
+    nx, ny = a.shape
+    x, y = np.ogrid[:nx, :ny]
+    radius = np.hypot(np.minimum(x, nx - x), np.minimum(y, ny - y))
+    shells = np.floor(radius + 0.5).astype(np.intp)
+    labels = shells.ravel()
+    counts = np.bincount(labels)
+    # The extra bin represents lags beyond the grid's maximum.
+    lookup = np.minimum(lags, counts.size).astype(np.intp)
+
+    def radial_difference(power):
+        power[0, 0] = 0  # This term cancels in C(0) - C(r).
+        corr = np.fft.irfft2(power, s=a.shape, axes=(0, 1))
+        sums = np.bincount(labels, weights=(corr[0, 0] - corr).ravel())
+        means = np.full(counts.size + 1, np.nan)
+        np.divide(sums, counts, out=means[:-1], where=counts > 0)
+        return means
+
+    f1 = np.fft.rfft2(u, norm="ortho")
+    s2 = 2 * radial_difference(abs(f1) ** 2)
+    f2 = np.fft.rfft2(u2, norm="ortho")
+    f3 = np.fft.rfft2(u2 * u, norm="ortho")
+    # The real cross-spectrum averages C_31(r) and C_31(-r).
+    s4 = radial_difference(8 * (f3 * f1.conj()).real - 6 * abs(f2) ** 2)
+
+    # Recompute small fourth moments directly when cancellation can matter.
+    m4 = np.mean(u2 * u2)
+    if m4 > 0:
+        small = (lookup != 0) & (s4[lookup] <= np.sqrt(np.finfo(float).eps) * m4)
+        for lag in np.unique(lookup[small]):
+            sum2 = sum4 = 0.0
+            for i, j in np.argwhere(shells == lag):
+                opposite = ((-i) % nx, (-j) % ny)
+                if (i, j) > opposite:
+                    continue
+                weight = 1 if (i, j) == opposite else 2
+                d = np.roll(a, (i, j), axis=(0, 1)) - a
+                d2 = d * d
+                sum2 += weight * d2.mean()
+                sum4 += weight * (d2 * d2).mean()
+            s2[lag] = sum2 / counts[lag]
+            s4[lag] = sum4 / counts[lag]
+
+    moments = np.maximum(np.stack((s2[lookup], s4[lookup])), 0)
+    orders = np.array([2, 4])
+    return xr.DataArray(
+        np.ldexp(moments, orders[:, None] * exponent),
+        dims=("order", "lag"),
+        coords={"order": orders, "lag": lags, "ell": ("lag", lags * float(field.dx))},
+        name="S",
     )
-    coords = geometry.coords()
-    coords["order"] = list(orders)
-    if fft_used.ndim:
-        coords["fft_used"] = fft_used
-    elif fft_used.chunks is None:
-        method = "fft" if fft_used.item() else "direct"
-    result = result.assign_coords(coords).rename("structure_function")
-    result["ell"].attrs["long_name"] = "Physical separation"
-    return result.assign_attrs(
-        boundary="periodic", direction=direction, method=method, transform_dims=",".join(dims)
-    )
 
-
-def structure_function(field, lags=None, orders=(2, 4), direction="radial", *,
-                       max_lag=None, dims=None, bin_width=None, method="auto", skipna=False):
-    """Compute S_p(ell) = mean(|f(x+ell) - f(x)|**p).
-
-    lags are integer cells; max_lag generates consecutive lags starting at
-    one. Set direction to a dimension name or an integer direction vector
-    for directional increments. Radial shells pool shifts of similar
-    physical length, keeping one representative of each opposite pair.
-
-    The direct method supports any positive order and optional NaN
-    omission per shift. FFT accelerates orders 2 and 4 on finite data.
-    Auto selects FFT for finite radial S2/S4, and direct otherwise.
-    """
-    orders = tuple(orders)
-    if not orders or any(not np.isfinite(order) or order <= 0 for order in orders):
-        raise ValueError("orders must contain positive finite numbers.")
-    if len(set(orders)) != len(orders):
-        raise ValueError("orders must be distinct.")
-    geometry = lag_geometry(
-        field, lags, max_lag=max_lag, dims=dims, direction=direction, bin_width=bin_width
-    )
-    return _calculate(field, geometry, orders, method, direction, skipna)
+def scale_kurtosis(field, lags, dims = 'radial'):
+    if dims == 'radial':
+        sf = radial_structure_function(field, lags)
+        k = sf.sel(order=4) / sf.sel(order=2)**2
+    elif dims == ('x' or 'y'):
+        sf = structure_function_2d(field, lags, [2,4], dims="x")
+        k = sf.sel(order=4) / sf.sel(order=2)**2
+    return k

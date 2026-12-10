@@ -9,6 +9,12 @@ AXES = ("x", "y", "z")
 COMPONENT_DIMS = ("c", "i", "j")
 
 
+
+def is_vector(field: xr.DataArray) -> bool:
+    """Return whether the DataArray has the turbOS component dimension c."""
+    return "c" in field.dims
+    
+
 def require_field(field):
     """Check that a field is a DataArray."""
     if not isinstance(field, xr.DataArray):

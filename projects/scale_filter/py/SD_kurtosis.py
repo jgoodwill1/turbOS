@@ -1,164 +1,126 @@
 # %%
-%reload_ext autoreload
-%autoreload 2
+from IPython import get_ipython
+ipy = get_ipython()
+if ipy is not None:
+    ipy.run_line_magic('reload_ext', 'autoreload')
+    ipy.run_line_magic('autoreload', '2')
 
-# %%
-from turbOS.sim.p3d.p3d import P3D
+from turbOS.io.p3d import P3D
 import matplotlib.pyplot as plt
-import xarray as xr
 import numpy as np
-
+from pathlib import Path
+import xarray as xr
 # %%
-# run = P3D(
-#     "/archive/tulasi/MEGARUNS_DATA_SUBSET/149p6",
-#     filenum="000",
-# )
-# #419
-# ds = run.load_xarray(419, variables=['Pe', 'ue', 'Pi', 'ui', 'ne', 'ni', 'E', 'J', 'Je', 'Ji'])
-# print(ds)
-ds = xr.open_dataset('../data/149p6_rs.nc')
+run = P3D(
+    "/archive/tulasi/MEGARUNS_DATA_SUBSET/149p6",
+    filenum="000",
+)
+#419
+ds = run.load_xarray(45, variables=['Pe', 'ue', 'Pi', 'ui', 'ne'])
+dx, dy = ds.dx, ds.dy
+# ds_t = xr.open_dataset('../data/149p6_rs.nc')
+# ds = ds_t
 
+from turbOS.core.filtering import kfilter
+kfil = 15
+ds['Pe'] = kfilter(ds['Pe'], kfil)
+ds['ue'] = kfilter(ds['ne'] * ds['ue'], kfil)/ kfilter(ds['ne'], kfil)
+ds['Pi'] = kfilter(ds['Pi'], kfil)
+ds['ui'] = kfilter(ds['ne'] * ds['ui'], kfil)/ kfilter(ds['ne'], kfil)
 # %%
-from turbOS.filter import kfilter
-# kf = None
-kf = 100
-
-ds['Pe'] = kfilter(ds['Pe'], kf)
-ds['ue'] = kfilter(ds['ue'], kf)
-ds['Pi'] = kfilter(ds['Pi'], kf)
-ds['ui'] = kfilter(ds['ui'], kf)
-
-for name, da in ds.data_vars.items():
-
-    if {"x", "y"}.issubset(da.dims):
-        ds[name] = kfilter(
-            da,
-            kcut=kf,
-        )
-
+# from turbOS.statistics.kurtosis import kurtosis
+from turbOS.analysis.structure_function import structure_function_2d, radial_structure_function
+lags = np.unique(np.geomspace(2, (1/2) * (4096), 50).astype(int))
+print(lags)
 # %%
-from turbOS.pressure_strain import pressure_strain
+from turbOS.analysis.energy_transfer import pressure_strain
 PSe = pressure_strain(ds['Pe'], ds['ue'])
-ds['PiDe'], ds['pthe'] = PSe['PiD'], PSe['pth']
-
 PSi = pressure_strain(ds['Pi'], ds['ui'])
-ds['PiDi'], ds['pthi']  = PSi['PiD'], PSi['pth']
-ds['JE'] = (ds["J"] * ds["E"]).sum("c")
-# ds['JeE'] = (ds["Je"] * ds["E"]).sum("c")
-# ds['JiE'] = (ds["Ji"] * ds["E"]).sum("c")
+PSe['PiD'].attrs.update({'dx': dx, 'dy': dy})
+PSi['PiD'].attrs.update({'dx': dx, 'dy': dy})
 
 # %%
-# from turbOS.statistics import increment_kurtosis
-# import xarray as xr
-# import numpy as np
+orders = [2,4]
+sfx_PiDe = structure_function_2d(PSe.PiD, lags, orders, dims="x", method = 'fft')
+sfy_PiDe = structure_function_2d(PSe.PiD, lags, orders, dims="y", method = 'fft')
+sfr_PiDe = radial_structure_function(PSe.PiD, lags)
 
-# max_shift = min(ds['PiDe'].sizes["x"], ds['PiDe'].sizes["y"]) // 2
-# shifts = np.unique(
-#     np.rint(np.geomspace(1, max_shift, 60)).astype(int)
-# )
-
-# K_e = xr.Dataset({
-#     "PiD_x": increment_kurtosis(ds['PiDe'], "x", shifts),
-#     "PiD_y": increment_kurtosis(ds['PiDe'], "y", shifts),
-#     "ptheta_x": increment_kurtosis(ds['pthe'], "x", shifts),
-#     "ptheta_y": increment_kurtosis(ds['pthe'], "y", shifts),
-# })
-
-# from turbOS.statistics import increment_kurtosis
-
-
-# max_shift = min(ds['PiDi'].sizes["x"], ds['PiDi'].sizes["y"]) // 2
-# shifts = np.unique(
-#     np.rint(np.geomspace(1, max_shift, 60)).astype(int)
-# )
-
-# K_i = xr.Dataset({
-#     "PiD_x": increment_kurtosis(ds['PiDi'], "x", shifts),
-#     "PiD_y": increment_kurtosis(ds['PiDi'], "y", shifts),
-#     "ptheta_x": increment_kurtosis(ds['pthi'], "x", shifts),
-#     "ptheta_y": increment_kurtosis(ds['pthi'], "y", shifts),
-# })
-
-# import xarray as xr
-
-# K = xr.concat(
-#     [K_e, K_i],
-#     dim=xr.IndexVariable("species", ["electron", "ion"]),
-#     join="exact",
-# )
-# if kf == None:
-#     kf = 0
-# K.to_netcdf(f"../data/inc_k{kf}_t.nc")
+kx_PiDe = sfx_PiDe.sel(order=4) / sfx_PiDe.sel(order=2)**2
+ky_PiDe = sfy_PiDe.sel(order=4) / sfy_PiDe.sel(order=2)**2
+kr_PiDe = sfr_PiDe.sel(order=4) / sfr_PiDe.sel(order=2)**2
 
 # %%
-kf = 100
-K = xr.load_dataset(f"../data/inc_k{kf}_t.nc")
+orders = [2,4]
+sfx_pthe = structure_function_2d(PSe.ptheta, lags, orders, dims="x", method = 'fft')
+sfy_pthe = structure_function_2d(PSe.ptheta, lags, orders, dims="y", method = 'fft')
+sfr_pthe = radial_structure_function(PSe.ptheta, lags)
 
-K_e = K.sel(species="electron", drop=True)
-K_i = K.sel(species="ion", drop=True)
-
-# %%
-print(K_e['ptheta_x'].values)
-
-# %%
-fig, ax = plt.subplots(2,2, figsize = (12, 8))
-
-ax[0,1].set_title("Electron")
-ax[0,0].set_title("Ion")
-
-
-ax[0,1].plot(K_e.ell, K_e.ptheta_x, ls = '-', c = 'red', label= r"$\kappa_{x}(p \theta_e)$")
-ax[0,1].plot(K_e.ell, K_e.ptheta_y, ls = '--', c = 'red', label=r"$\kappa_{y}(p \theta_e)$")
-
-ax[0,0].plot(K_i.ell, K_i.ptheta_x, ls = '-', c = 'blue', label= r"$\kappa_{x}(p \theta_i)$")
-ax[0,0].plot(K_i.ell, K_i.ptheta_y, ls = '--', c = 'blue', label=r"$\kappa_{y}(p \theta_i)$")
-
-ax[1,1].plot(K_e.ell, K_e.PiD_x, ls = '-', c = 'red', label= r"$\kappa_{x}( Pi\text{-}D_e)$")
-ax[1,1].plot(K_e.ell, K_e.PiD_y, ls = '--', c = 'red', label=r"$\kappa_{y}( Pi\text{-}D_e)$")
-
-ax[1,0].plot(K_i.ell, K_i.PiD_x, ls = '-', c = 'blue', label= r"$\kappa_{x}(Pi\text{-}D_i)$")
-ax[1,0].plot(K_i.ell, K_i.PiD_y, ls = '--', c = 'blue', label=r"$\kappa_{y}(Pi\text{-}D_i)$")
-
-
-# ax[0,0].set_ylim(0, 10)
-# ax[0,1].set_ylim(0, 10)
-
-# ax[1,0].set_ylim(0, 30)
-# ax[1,1].set_ylim(0, 200)
-
-
-for i in range(2):
-    for j in range(2):
-        ax[i,j].grid(True)
-
-
-for i in range(2):
-        ax[0,i].axhline(3, color="k", linestyle="--")
-        ax[0,i].set(xscale="log", xlabel=r"$\ell/d_i$")
-        ax[0,i].set_ylim(0, 5)
-        ax[0,i].set_xlim(4e-2, 7e1)
-        ax[0,i].legend()
-
-for i in range(2):
-        ax[1,i].axhline(3, color="k", linestyle="--")
-        ax[1,i].set(xscale="log", xlabel=r"$\ell/d_i$")
-        ax[1,i].set_xlim(4e-2, 7e1)
-        ax[1,i].legend(loc='upper right')
-fig.tight_layout()
-fig.savefig("../fig/SD_kurtosis.png")
+kx_pthe = sfx_pthe.sel(order=4) / sfx_pthe.sel(order=2)**2
+ky_pthe = sfy_pthe.sel(order=4) / sfy_pthe.sel(order=2)**2
+kr_pthe = sfr_pthe.sel(order=4) / sfr_pthe.sel(order=2)**2
 
 # %%
-from turbOS.statistics import kurtosis
+orders = [2,4]
+sfx_pthi = structure_function_2d(PSi.ptheta, lags, orders, dims="x", method = 'fft')
+sfy_pthi = structure_function_2d(PSi.ptheta, lags, orders, dims="y", method = 'fft')
+sfr_pthi = radial_structure_function(PSi.ptheta, lags)
 
-pthi_kurt = kurtosis(ds['pthi'])
-pidi_kurt = kurtosis(ds['PiDi'])
-
-pthe_kurt = kurtosis(ds['pthe'])
-pide_kurt = kurtosis(ds['PiDe'])
-
-je_kurt = kurtosis(ds['JE'])
+kx_pthi = sfx_pthi.sel(order=4) / sfx_pthi.sel(order=2)**2
+ky_pthi = sfy_pthi.sel(order=4) / sfy_pthi.sel(order=2)**2
+kr_pthi = sfr_pthi.sel(order=4) / sfr_pthi.sel(order=2)**2
 
 # %%
-print(pthi_kurt.values, pidi_kurt.values, '\n', pthe_kurt.values, pide_kurt.values, '\n',je_kurt.values)
+orders = [2,4]
+sfx_PiDi = structure_function_2d(PSi.PiD, lags, orders, dims="x", method = 'fft')
+sfy_PiDi = structure_function_2d(PSi.PiD, lags, orders, dims="y", method = 'fft')
+sfr_PiDi = radial_structure_function(PSi.PiD, lags)
+
+kx_PiDi = sfx_PiDi.sel(order=4) / sfx_PiDi.sel(order=2)**2
+ky_PiDi = sfy_PiDi.sel(order=4) / sfy_PiDi.sel(order=2)**2
+kr_PiDi = sfr_PiDi.sel(order=4) / sfr_PiDi.sel(order=2)**2
+# %%
+
+import matplotlib.pyplot as plt
+
+out_dir = Path("fig")
+
+fig, ax = plt.subplots(2, 2)
+ax[0,0].plot(kr_pthi.ell, kr_pthi, label = r'$\kappa_{r, p \theta_i}$')
+ax[0,0].plot(kx_pthi.ell, kx_pthi, label = r'$\kappa_{x, p \theta_i}$')
+ax[0,0].plot(ky_pthi.ell, ky_pthi, label = r'$\kappa_{y, p \theta_i}$')
 
 
+ax[1,0].plot(kr_PiDi.ell, kr_PiDi, label = r'$\kappa_{r, Pi\text{-}D_i}$')
+ax[1,0].plot(kx_PiDi.ell, kx_PiDi, label = r'$\kappa_{x, Pi\text{-}D_i}$')
+ax[1,0].plot(ky_PiDi.ell, ky_PiDi, label = r'$\kappa_{y, Pi\text{-}D_i}$')
+
+ax[0,1].plot(kr_pthe.ell, kr_pthe, label = r'$\kappa_{r, p \theta_e}$')
+ax[0,1].plot(kx_pthe.ell, kx_pthe, label = r'$\kappa_{x, p \theta_e}$')
+ax[0,1].plot(ky_pthe.ell, ky_pthe, label = r'$\kappa_{y, p \theta_e}$')
+
+ax[1,1].plot(kr_PiDe.ell, kr_PiDe, label = r'$\kappa_{r, Pi\text{-}D_e}$')
+ax[1,1].plot(kx_PiDe.ell, kx_PiDe, label = r'$\kappa_{x, Pi\text{-}D_e}$')
+ax[1,1].plot(ky_PiDe.ell, ky_PiDe, label = r'$\kappa_{y, Pi\text{-}D_e}$')
+
+
+
+params = {
+    'xscale': 'log',
+    # 'yscale': 'log',
+    'xlabel': r'$\ell/d_i$',
+    'ylabel': r'$\kappa(\ell)$',
+    # 'xlim': (0.1, 100),
+    # 'ylim': (0, 5)
+}
+
+for axs in ax.flatten():
+    axs.set(**params)
+    axs.legend()
+    axs.grid()
+    axs.axhline(3, c = 'b', ls = '--')
+
+for axs in ax[0,:]:
+    axs.set_ylim(0, 5)
+
+
+plt.show()

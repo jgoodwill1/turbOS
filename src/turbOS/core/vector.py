@@ -16,6 +16,10 @@ def create_vector(x, y, z, name=None):
     return vector.transpose(*x.dims, "c").rename(name)
 
 
+def is_vector(field: xr.DataArray) -> bool:
+    """Return whether the field has a vector component dimension."""
+    return "c" in field.dims
+
 def dot(a, b):
     """Bilinear Cartesian dot product."""
     a, b = align_fields(cartesian(a, "c"), cartesian(b, "c"), ("c",), ("c",))
