@@ -14,7 +14,7 @@ nslice = np.arange(run.numslices)
 print(nslice)
 
 # %%
-from turbOS.average import time_average
+from turbOS.analysis. import time_average
 
 avg = time_average(
     run,

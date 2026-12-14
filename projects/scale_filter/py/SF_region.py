@@ -1,47 +1,38 @@
 # %%
-%load_ext autoreload
-%autoreload 2
+from IPython import get_ipython
+ipy = get_ipython()
+if ipy is not None:
+    ipy.run_line_magic('reload_ext', 'autoreload')
+    ipy.run_line_magic('autoreload', '2')
 
-# %%
-from turbOS.sim.p3d.p3d import P3D
+from turbOS.io.p3d import P3D
 import matplotlib.pyplot as plt
-
-# %%
+import numpy as np
+from pathlib import Path
 import xarray as xr
-# run = P3D(
-#     "/archive/tulasi/MEGARUNS_DATA_SUBSET/149p6",
-#     filenum="000",
-# )
-# #419
-# ds = run.load_xarray(419, variables=['Pe', 'ue', 'Pi', 'ui', 'J', 'Je', 'Ji', 'E', 'ne', 'ni'])
-# print(ds)
+# %%
+run = P3D(
+    "/archive/tulasi/MEGARUNS_DATA_SUBSET/149p6",
+    filenum="000",
+)
+#22 for twci = 102
+vars = ['J', 'Je','Ji','E', 'Pe', 'ue', 'Pi', 'ui', 'ne']
+ds = run.load_xarray(45, variables=vars)
+# run_rs = xr.open_dataset('../data/149p6_rs.nc')
+# ds_t = run_rs[vars]
+# ds_t.attrs = ds.attrs.copy()
+# ds = ds_t
 
-ds = xr.open_dataset('../data/149p6_rs.nc')
+
 
 # %%
-from turbOS.filter import kfilter
-
-# kfil = 90
-# ds['Pe'] = kfilter(ds['Pe'], kfil)
-# ds['ue'] = kfilter(ds['ne'] * ds['ue'], kfil)/ kfilter(ds['ne'], kfil)
-# ds['Pi'] = kfilter(ds['Pi'], kfil)
-# ds['ui'] = kfilter(ds['ni'] * ds['ui'], kfil)/ kfilter(ds['ni'], kfil)
-
-# for name, da in ds.data_vars.items():
-
-#     if {"x", "y"}.issubset(da.dims):
-#         ds[name] = kfilter(
-#             da,
-#             kcut=20,
-#         )
-
-# %%
-from turbOS.diagnostics.pressure_strain import pressure_strain
+from turbOS.analysis.energy_transfer import pressure_strain
 PSe = pressure_strain(ds['Pe'], ds['ue'])
-ds['PiDe'], ds['pthe'] = PSe['PiD'], PSe['ptheta']
-
 PSi = pressure_strain(ds['Pi'], ds['ui'])
-ds['PiDi'], ds['pthi']  = PSi['PiD'], PSi['ptheta']
+for name in PSe.data_vars:
+    PSe[name].attrs = ds.attrs.copy()
+    PSi[name].attrs = ds.attrs.copy()
+
 ds['JE'] = (ds["J"] * ds["E"]).sum("c")
 ds['JeE'] = (ds["Je"] * ds["E"]).sum("c")
 ds['JiE'] = (ds["Ji"] * ds["E"]).sum("c")
@@ -54,10 +45,10 @@ def standardize(da, dims=("x", "y")):
     return (da - mean) / std
 
 # %%
-pide_n = standardize(ds['PiDe'])
-pidi_n = standardize(ds['PiDi'])
-pthe_n = standardize(ds['pthe'])
-pthi_n = standardize(ds['pthi'])
+pide_n = standardize(PSe.PiD)
+pidi_n = standardize(PSi.PiD)
+pthe_n = standardize(PSe.ptheta)
+pthi_n = standardize(PSi.ptheta)
 JE_n = standardize(ds['JE'])
 JeE_n = standardize(ds['JeE'])
 JiE_n = standardize(ds['JiE'])
@@ -73,7 +64,7 @@ cmap1.set_bad('white')
 cmap2 = ListedColormap(['lightgray'])
 cmap2.set_bad('white')
 
-cmap3 = ListedColormap(['lightpink'])
+cmap3 = ListedColormap(['red'])
 cmap3.set_bad('white')
 
 cmaps = [cmap1, cmap2, cmap3]
@@ -112,7 +103,8 @@ fig, ax = plt.subplots(3, 3, figsize=(12, 12), sharex=True, sharey=True)
 for row in range(3):
     for col in range(3):
         ax[row, col].set_box_aspect(1) 
-        ax[row, col].imshow(masked_data[row, col], interpolation='auto', origin='lower', extent=(ds.x[0], ds.x[-1], ds.y[0], ds.y[-1]), cmap=cmaps[row], vmin=0, vmax=1)
+        ext = (ds.x[0], ds.x[-1], ds.y[0], ds.y[-1])
+        ax[row, col].imshow(masked_data[row, col], interpolation='bicubic', extent = ext, origin = 'lower', cmap=cmaps[row])
 
         # masked_data[row, col].plot(
         #     ax=ax[row, col],
@@ -121,12 +113,12 @@ for row in range(3):
         #     add_colorbar=False,
         # )
 
-        ax[row, col].text(
-            0.05, 0.95, f'({chr(97 + row * 3 + col)})',
-            transform=ax[row, col].transAxes,
-            ha='left', va='top',
-            fontsize=14,
-        )
+        # ax[row, col].text(
+        #     0.05, 0.95, f'({chr(97 + row * 3 + col)})',
+        #     transform=ax[row, col].transAxes,
+        #     ha='left', va='top',
+        #     fontsize=14,
+        # )
 
         for i, region in enumerate(["Region I", "Region II", "Region III"]):
             ax[i, -1].text(
@@ -140,6 +132,16 @@ for row in range(3):
 
         ax[row, 0].set_ylabel(r'$y (d_i)$' , fontsize = 14)
         ax[-1, col].set_xlabel(r'$x (d_i)$', fontsize = 14)
+
+txt = ['(a)', '(b)', '(c)', '(d)', '(e)', '(f)', '(g)', '(h)', '(i)']
+for i, axs in enumerate(ax.flatten()):
+    axs.text(
+        0.05, 0.95, txt[i],
+        transform=axs.transAxes,
+        ha='left', va='top',
+        fontsize=14,
+    )
+
 
 
 ax[0, 0].set_title(r'$p \theta_i$', fontsize=16)

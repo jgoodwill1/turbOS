@@ -1,25 +1,33 @@
 # %%
-%load_ext autoreload
-%autoreload 2
-
+from IPython import get_ipython
+ipy = get_ipython()
+if ipy is not None:
+    ipy.run_line_magic('reload_ext', 'autoreload')
+    ipy.run_line_magic('autoreload', '2')
 # %%
-from turbOS.sim.p3d.p3d import P3D
+from turbOS.io.p3d import P3D
 import matplotlib.pyplot as plt
 import numpy as np
+from pathlib import Path
+import xarray as xr
 
 # %%
-import xarray as xr
 run = P3D(
     "/archive/tulasi/MEGARUNS_DATA_SUBSET/149p6",
     filenum="000",
 )
-419
-ds = run.load_xarray(419, variables=['Pe', 'ue', 'Pi', 'ui', 'J', 'Je', 'Ji', 'E', 'ne', 'ni'])
-print(ds)
-# ds = xr.open_dataset('../data/149p6_rs.nc')
+#419
+vars = ['J', 'Je','Ji','E', 'Pe', 'ue', 'Pi', 'ui', 'ne']
+ds = run.load_xarray(45, variables=vars)
+
+### Time Avg
+# run_rs = xr.open_dataset('../data/149p6_rs.nc')
+# ds_t = run_rs[vars]
+# ds_t.attrs = ds.attrs.copy()
+# ds = ds_t
 
 # %%
-# from turbos.filter import kfilter
+# from turbOS.core.filtering import kfilter
 
 # kfil = 13
 # ds['Pe'] = kfilter(ds['Pe'], kfil)
@@ -28,21 +36,13 @@ print(ds)
 # ds['ui'] = kfilter(ds['ni'] * ds['ui'], kfil)/ kfilter(ds['ni'], kfil)
 
 
-# for name, da in ds.data_vars.items():
-
-#     if {"x", "y"}.issubset(da.dims):
-#         ds[name] = kfilter(
-#             da,
-#             kcut=13,
-#         )
-
 # %%
-from turbOS.pressure_strain import pressure_strain
+from turbOS.analysis.energy_transfer import pressure_strain
 PSe = pressure_strain(ds['Pe'], ds['ue'])
-ds['PiDe'], ds['pthe'] = PSe['PiD'], PSe['pth']
+ds['PiDe'], ds['pthe'] = PSe['PiD'], PSe['ptheta']
 
 PSi = pressure_strain(ds['Pi'], ds['ui'])
-ds['PiDi'], ds['pthi']  = PSi['PiD'], PSi['pth']
+ds['PiDi'], ds['pthi']  = PSi['PiD'], PSi['ptheta']
 
 
 ds['JE'] = (ds["J"] * ds["E"]).sum("c")
@@ -197,16 +197,6 @@ ax[1].axvspan(reg1[1][0], reg1[1][1], fc="lightblue", alpha=1, zorder=2, ec='bla
 ax[2].axvspan(reg1[2][0], reg1[2][1], fc="lightblue", alpha=1, zorder=2, ec='black', linewidth=1)
 
 
-# nbins = 2000
-# ax[0].hist(pidi_n.values.flatten(), bins=nbins, density=True, histtype='step', edgecolor = 'magenta', label=r'$Pi-D_i$')
-# ax[0].hist(pthi_n.values.flatten(), bins=nbins, density=True, histtype='step', edgecolor = 'green')
-# ax[1].hist(pide_n.values.flatten(), bins=nbins, density=True, histtype='step', edgecolor = 'magenta')
-# ax[1].hist(pthe_n.values.flatten(), bins=nbins, density=True, histtype='step', edgecolor = 'green')
-# ax[2].hist(JE_n.values.flatten()  , bins=nbins, density=True, histtype='step', edgecolor = 'magenta')
-# ax[2].hist(JeE_n.values.flatten(), bins=nbins, density=True, histtype='step', edgecolor = 'blue')
-# ax[2].hist(JiE_n.values.flatten(), bins=nbins, density=True, histtype='step', edgecolor = 'green')
-
-
 for a in ax:
     a.set_yscale('log')
     a.set_ylim(1e-6, 2e0)
@@ -287,13 +277,15 @@ for a in ax:
 
     a.tick_params(axis='both', labelsize=15)
 plt.tight_layout()
-f.savefig('../fig/PDF.png')
+# %%
+fig_dir = Path("~/turbOS/projects/scale_filter/fig").expanduser()
+f.savefig(fig_dir / "PDF.png", dpi=300, bbox_inches="tight")
 
 # %%
 
 
 # %%
-from turbOS.statistics import kurtosis
+from turbOS.core.statistics import kurtosis
 
 pthi_kurt = kurtosis(pthi_n)
 pidi_kurt = kurtosis(pidi_n)
